@@ -47,15 +47,15 @@ A lightweight, modern background task manager with system tray integration for L
 ### One-Line Install (Arch/CachyOS)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/YOUR_USERNAME/task-runner/main/dist/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/q3git/agent-runner/main/dist/install.sh | bash
 ```
 
 ### Manual Install
 
 ```bash
 # Clone the repository
-git clone https://github.com/YOUR_USERNAME/task-runner.git
-cd task-runner
+git clone https://github.com/q3git/agent-runner.git
+cd agent-runner
 
 # Run the installer
 ./dist/install.sh

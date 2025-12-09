@@ -11,7 +11,7 @@ Usage:
 """
 
 __version__ = "1.0.0"
-__author__ = "Stefano Attademo"
+__author__ = "Task Runner Project"
 
 import sys
 import os
@@ -220,6 +220,13 @@ class ManagedTask(QObject):
             if not self.process.waitForFinished(3000):
                 self._log("[TASK] Force killing...")
                 self.process.kill()
+
+    def write_stdin(self, text: str):
+        """Send input to the process's stdin."""
+        if self.process and self.status == TaskStatus.RUNNING:
+            data = (text + "\n").encode("utf-8")
+            self.process.write(data)
+            self._log(f"[INPUT] {text}")
 
     def restart(self):
         self.stop()
@@ -1280,7 +1287,7 @@ class MainWindow(QWidget):
         elif action == "restart":
             task.restart()
         elif action == "logs":
-            self.log_viewer.set_task(task)
+            self.console.set_task(task)
         elif action == "edit":
             self.edit_task(task)
         elif action == "delete":
