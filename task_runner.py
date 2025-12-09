@@ -141,6 +141,138 @@ LOG_DIR = CONFIG_DIR / "logs"
 
 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 LOG_DIR.mkdir(parents=True, exist_ok=True)
+SETTINGS_FILE = CONFIG_DIR / "settings.json"
+
+# =============================================================================
+# App Settings
+# =============================================================================
+
+@dataclass
+class AppSettings:
+    """Application-wide settings."""
+    notifications_enabled: bool = True
+    notification_on_attention: bool = True  # Notify when task needs input
+    notification_on_error: bool = True      # Notify on task error
+    notification_on_complete: bool = False  # Notify on task completion
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "AppSettings":
+        valid_fields = {f.name for f in fields(cls)}
+        filtered_data = {k: v for k, v in data.items() if k in valid_fields}
+        return cls(**filtered_data)
+
+    def save(self):
+        with open(SETTINGS_FILE, "w") as f:
+            json.dump(self.to_dict(), f, indent=2)
+
+    @classmethod
+    def load(cls) -> "AppSettings":
+        if not SETTINGS_FILE.exists():
+            return cls()
+        try:
+            with open(SETTINGS_FILE) as f:
+                return cls.from_dict(json.load(f))
+        except Exception:
+            return cls()
+
+# Global settings instance
+app_settings = AppSettings.load()
+
+# =============================================================================
+# Input Detection Patterns
+# =============================================================================
+
+# Patterns that indicate a CLI tool is waiting for user input
+# These are compiled regex patterns for efficiency
+import re
+
+INPUT_REQUEST_PATTERNS = [
+    # Common prompt patterns
+    re.compile(r"\?\s*$"),                          # Ends with ?
+    re.compile(r"\[Y/n\]", re.IGNORECASE),          # Yes/No prompts
+    re.compile(r"\[y/N\]", re.IGNORECASE),
+    re.compile(r"\(yes/no\)", re.IGNORECASE),
+    re.compile(r"press enter|hit enter", re.IGNORECASE),
+    re.compile(r"continue\?", re.IGNORECASE),
+
+    # Goose CLI patterns
+    re.compile(r"^>\s*$"),                          # Goose prompt
+    re.compile(r"goose>\s*$", re.IGNORECASE),
+
+    # Claude Code patterns
+    re.compile(r"claude>\s*$", re.IGNORECASE),
+    re.compile(r"^>\s+", re.MULTILINE),             # Claude's input prompt
+
+    # Aider patterns
+    re.compile(r"aider>\s*$", re.IGNORECASE),
+    re.compile(r"^>\s*$"),
+
+    # Generic input prompts
+    re.compile(r":\s*$"),                           # Ends with colon (common prompt)
+    re.compile(r"input:\s*$", re.IGNORECASE),
+    re.compile(r"enter.*:\s*$", re.IGNORECASE),
+    re.compile(r"password:\s*$", re.IGNORECASE),
+    re.compile(r"passphrase:\s*$", re.IGNORECASE),
+
+    # Confirmation prompts
+    re.compile(r"proceed\?", re.IGNORECASE),
+    re.compile(r"confirm", re.IGNORECASE),
+    re.compile(r"are you sure", re.IGNORECASE),
+
+    # Shell-GPT patterns
+    re.compile(r"sgpt>\s*$", re.IGNORECASE),
+
+    # Mentat patterns
+    re.compile(r"mentat>\s*$", re.IGNORECASE),
+]
+
+# Patterns that indicate output is still streaming (NOT waiting for input)
+OUTPUT_STREAMING_PATTERNS = [
+    re.compile(r"\.{3}$"),                          # Ends with ...
+    re.compile(r"loading", re.IGNORECASE),
+    re.compile(r"processing", re.IGNORECASE),
+    re.compile(r"thinking", re.IGNORECASE),
+    re.compile(r"working", re.IGNORECASE),
+]
+
+def detect_input_request(text: str) -> bool:
+    """
+    Detect if the given text indicates the process is waiting for user input.
+    Returns True if input is likely being requested.
+    """
+    # Get the last few lines (the prompt is usually at the end)
+    lines = text.strip().split("\n")
+    last_lines = "\n".join(lines[-3:]) if len(lines) > 3 else text
+
+    # Check if it looks like streaming output (not waiting)
+    for pattern in OUTPUT_STREAMING_PATTERNS:
+        if pattern.search(last_lines):
+            return False
+
+    # Check for input request patterns
+    for pattern in INPUT_REQUEST_PATTERNS:
+        if pattern.search(last_lines):
+            return True
+
+    return False
+
+# =============================================================================
+# OS Notifications
+# =============================================================================
+
+def check_notification_support() -> bool:
+    """Check if desktop notifications are supported."""
+    try:
+        # Try to import the notification library
+        from PyQt6.QtWidgets import QSystemTrayIcon
+        return QSystemTrayIcon.isSystemTrayAvailable()
+    except Exception:
+        return False
+
+HAS_NOTIFICATIONS = check_notification_support()
 
 # =============================================================================
 # Terminal Detection & tmux Support
@@ -211,6 +343,7 @@ class TaskStatus(Enum):
     RUNNING = "running"
     ERROR = "error"
     STARTING = "starting"
+    AWAITING_INPUT = "awaiting_input"  # Task is waiting for user input
 
 @dataclass
 class TaskConfig:
@@ -955,6 +1088,7 @@ class ManagedTask(QObject):
     status_changed = pyqtSignal(str)  # task_id
     output_received = pyqtSignal(str, str)  # task_id, text
     resources_updated = pyqtSignal(str)  # task_id
+    attention_required = pyqtSignal(str, bool)  # task_id, requires_attention
 
     def __init__(self, task_id: str, config: TaskConfig, parent=None):
         super().__init__(parent)
@@ -979,6 +1113,12 @@ class ManagedTask(QObject):
 
         # Track if terminal is attached
         self._terminal_attached = False
+
+        # Attention/input request tracking
+        self._awaiting_input = False
+        self._last_output_time: Optional[datetime] = None
+        self._input_check_timer: Optional[QTimer] = None
+        self._recent_output_buffer: list[str] = []  # Last few lines for pattern detection
 
     @property
     def tmux_session_name(self) -> str:
@@ -1244,13 +1384,60 @@ class ManagedTask(QObject):
             data = os.read(self._master_fd, 4096)
             if data:
                 text = data.decode("utf-8", errors="replace")
+                # Track output timing for input detection
+                self._last_output_time = datetime.now()
+
                 # Filter out duplicate lines from tmux capture
                 for line in text.split("\n"):
                     line = line.rstrip()
                     if line and (not self.log_buffer or not self.log_buffer[-1].endswith(line)):
                         self._log(line)
+                        # Keep recent output for pattern detection
+                        self._recent_output_buffer.append(line)
+                        if len(self._recent_output_buffer) > 10:
+                            self._recent_output_buffer.pop(0)
+
+                # Check for input request patterns
+                self._check_for_input_request()
         except OSError:
             pass
+
+    def _check_for_input_request(self):
+        """Check if the recent output indicates the process is waiting for input."""
+        if not self._recent_output_buffer:
+            return
+
+        # Combine recent lines for pattern matching
+        recent_text = "\n".join(self._recent_output_buffer)
+
+        # Detect if input is being requested
+        is_awaiting = detect_input_request(recent_text)
+
+        if is_awaiting and not self._awaiting_input:
+            # Transition to awaiting input state
+            self._awaiting_input = True
+            self.status = TaskStatus.AWAITING_INPUT
+            self.status_changed.emit(self.id)
+            self.attention_required.emit(self.id, True)
+            debug_log(f"Task {self.id} is now awaiting input")
+        elif not is_awaiting and self._awaiting_input:
+            # No longer awaiting input (user provided input or output resumed)
+            self._awaiting_input = False
+            if self.status == TaskStatus.AWAITING_INPUT:
+                self.status = TaskStatus.RUNNING
+                self.status_changed.emit(self.id)
+            self.attention_required.emit(self.id, False)
+            debug_log(f"Task {self.id} no longer awaiting input")
+
+    def clear_attention(self):
+        """Clear the awaiting input state (e.g., after user provides input)."""
+        if self._awaiting_input:
+            self._awaiting_input = False
+            self._recent_output_buffer.clear()
+            if self.status == TaskStatus.AWAITING_INPUT:
+                self.status = TaskStatus.RUNNING
+                self.status_changed.emit(self.id)
+            self.attention_required.emit(self.id, False)
 
     def _cleanup(self):
         """Clean up resources."""
@@ -1370,8 +1557,11 @@ class ManagedTask(QObject):
 
     def write_stdin(self, text: str):
         """Send input to the process."""
-        if self.status != TaskStatus.RUNNING:
+        if self.status not in (TaskStatus.RUNNING, TaskStatus.AWAITING_INPUT):
             return
+
+        # Clear attention state when user provides input
+        self.clear_attention()
 
         if HAS_TMUX and self._tmux_session_exists():
             # Send keys to tmux session
@@ -1418,7 +1608,7 @@ class ManagedTask(QObject):
 
     def can_open_in_terminal(self) -> bool:
         """Check if this task can be opened in terminal."""
-        return HAS_TMUX and DEFAULT_TERMINAL is not None and self.status == TaskStatus.RUNNING
+        return HAS_TMUX and DEFAULT_TERMINAL is not None and self.status in (TaskStatus.RUNNING, TaskStatus.AWAITING_INPUT)
 
     def _log(self, text: str):
         timestamp = datetime.now().strftime("%H:%M:%S")
@@ -3174,14 +3364,22 @@ class TaskCard(QFrame):
         status = self.task.status
 
         colors = {
-            TaskStatus.RUNNING: "#4ade80",
-            TaskStatus.STOPPED: "#71717a",
-            TaskStatus.ERROR: "#f87171",
-            TaskStatus.STARTING: "#fbbf24",
+            TaskStatus.RUNNING: "#4ade80",       # Green
+            TaskStatus.STOPPED: "#71717a",       # Gray
+            TaskStatus.ERROR: "#f87171",         # Red
+            TaskStatus.STARTING: "#fbbf24",      # Yellow
+            TaskStatus.AWAITING_INPUT: "#f472b6", # Pink/Magenta - attention needed
         }
-        self.status_dot.setStyleSheet(f"color: {colors[status]}; font-size: 16px;")
+        color = colors.get(status, "#71717a")
+        self.status_dot.setStyleSheet(f"color: {color}; font-size: 16px;")
 
-        if status == TaskStatus.RUNNING:
+        is_running = status in (TaskStatus.RUNNING, TaskStatus.AWAITING_INPUT)
+
+        if status == TaskStatus.AWAITING_INPUT:
+            self.detail_label.setText(f"⚠ Awaiting Input • {self.task.uptime}")
+            self.setProperty("status", "attention")
+            self.resource_widget.setVisible(HAS_PSUTIL)
+        elif status == TaskStatus.RUNNING:
             self.detail_label.setText(f"Running • {self.task.uptime}")
             self.setProperty("status", "running")
             self.resource_widget.setVisible(HAS_PSUTIL)
@@ -3195,9 +3393,9 @@ class TaskCard(QFrame):
             self.resource_widget.setVisible(False)
 
         # Toggle button visibility
-        self.start_btn.setVisible(status != TaskStatus.RUNNING)
-        self.stop_btn.setVisible(status == TaskStatus.RUNNING)
-        self.restart_btn.setVisible(status == TaskStatus.RUNNING)
+        self.start_btn.setVisible(not is_running)
+        self.stop_btn.setVisible(is_running)
+        self.restart_btn.setVisible(is_running)
         self.terminal_btn.setVisible(self.task.can_open_in_terminal())
 
         self.style().unpolish(self)
@@ -3308,10 +3506,18 @@ class LogViewer(QWidget):
 
     def _update_input_visibility(self):
         """Show/hide input field and terminal button based on task status."""
-        if self.current_task and self.current_task.status == TaskStatus.RUNNING:
+        is_active = self.current_task and self.current_task.status in (TaskStatus.RUNNING, TaskStatus.AWAITING_INPUT)
+        if is_active:
             self.input_widget.setVisible(True)
             self.input_field.setEnabled(True)
             self.terminal_btn.setVisible(self.current_task.can_open_in_terminal())
+            # Highlight input field if awaiting input
+            if self.current_task.status == TaskStatus.AWAITING_INPUT:
+                self.input_field.setStyleSheet("border: 2px solid #f472b6; background-color: #1f1f23;")
+                self.input_field.setPlaceholderText("⚠ Task is waiting for your input...")
+            else:
+                self.input_field.setStyleSheet("")
+                self.input_field.setPlaceholderText("Enter input for the running task...")
         else:
             self.input_widget.setVisible(False)
             self.terminal_btn.setVisible(False)
@@ -3336,6 +3542,86 @@ class LogViewer(QWidget):
         self.log_view.clear()
         if self.current_task:
             self.current_task.log_buffer.clear()
+
+
+class SettingsDialog(QDialog):
+    """Dialog for configuring application settings."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.setMinimumWidth(400)
+        self.setup_ui()
+
+    def setup_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setSpacing(16)
+
+        # Notifications section
+        notif_group = QGroupBox("Notifications")
+        notif_layout = QVBoxLayout(notif_group)
+
+        self.enable_notif = QCheckBox("Enable desktop notifications")
+        self.enable_notif.setChecked(app_settings.notifications_enabled)
+        notif_layout.addWidget(self.enable_notif)
+
+        self.notif_attention = QCheckBox("Notify when task needs input")
+        self.notif_attention.setChecked(app_settings.notification_on_attention)
+        notif_layout.addWidget(self.notif_attention)
+
+        self.notif_error = QCheckBox("Notify on task error")
+        self.notif_error.setChecked(app_settings.notification_on_error)
+        notif_layout.addWidget(self.notif_error)
+
+        self.notif_complete = QCheckBox("Notify on task completion")
+        self.notif_complete.setChecked(app_settings.notification_on_complete)
+        notif_layout.addWidget(self.notif_complete)
+
+        layout.addWidget(notif_group)
+
+        # Connect enable toggle to enable/disable sub-options
+        self.enable_notif.toggled.connect(self._update_notif_options)
+        self._update_notif_options(app_settings.notifications_enabled)
+
+        # Info about notifications
+        if not HAS_NOTIFICATIONS:
+            warn_label = QLabel("Desktop notifications may not be available on this system.")
+            warn_label.setStyleSheet("color: #fbbf24; font-style: italic;")
+            layout.addWidget(warn_label)
+
+        layout.addStretch()
+
+        # Buttons
+        btn_layout = QHBoxLayout()
+        btn_layout.addStretch()
+
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        btn_layout.addWidget(cancel_btn)
+
+        save_btn = QPushButton("Save")
+        save_btn.setObjectName("success")
+        save_btn.clicked.connect(self.save_settings)
+        btn_layout.addWidget(save_btn)
+
+        layout.addLayout(btn_layout)
+
+    def _update_notif_options(self, enabled: bool):
+        """Enable/disable notification sub-options based on master toggle."""
+        self.notif_attention.setEnabled(enabled)
+        self.notif_error.setEnabled(enabled)
+        self.notif_complete.setEnabled(enabled)
+
+    def save_settings(self):
+        """Save settings and close dialog."""
+        global app_settings
+        app_settings.notifications_enabled = self.enable_notif.isChecked()
+        app_settings.notification_on_attention = self.notif_attention.isChecked()
+        app_settings.notification_on_error = self.notif_error.isChecked()
+        app_settings.notification_on_complete = self.notif_complete.isChecked()
+        app_settings.save()
+        self.accept()
+
 
 class MainWindow(QWidget):
     """Main application window."""
@@ -3391,6 +3677,12 @@ class MainWindow(QWidget):
         self._update_agent_menu()
         self.start_agent_btn.setMenu(self.start_agent_menu)
         header_layout.addWidget(self.start_agent_btn)
+
+        settings_btn = QPushButton("⚙")
+        settings_btn.setFixedWidth(36)
+        settings_btn.setToolTip("Settings")
+        settings_btn.clicked.connect(self.open_settings)
+        header_layout.addWidget(settings_btn)
 
         layout.addWidget(header)
 
@@ -3470,6 +3762,11 @@ class MainWindow(QWidget):
             config = dialog.get_config()
             if config:
                 self.manager.add_task(config)
+
+    def open_settings(self):
+        """Open the settings dialog."""
+        dialog = SettingsDialog(self)
+        dialog.exec()
 
     def create_agent(self, edit_template: Optional[AgentTemplate] = None):
         """Open the Create Agent dialog to create/edit an agent template."""
@@ -3619,23 +3916,99 @@ class TrayIcon(QSystemTrayIcon):
         self.manager = manager
         self.main_window = main_window
 
-        self.setIcon(self.create_icon())
+        # Track attention state
+        self._tasks_needing_attention: set[str] = set()
+        self._normal_icon = self._create_icon(attention=False)
+        self._attention_icon = self._create_icon(attention=True)
+
+        self.setIcon(self._normal_icon)
         self.setToolTip("Task Runner")
         self.setup_menu()
 
         self.activated.connect(self.on_activated)
 
         # Update menu when tasks change
-        manager.task_added.connect(self.setup_menu)
-        manager.task_removed.connect(self.setup_menu)
+        manager.task_added.connect(self._on_task_added)
+        manager.task_removed.connect(self._on_task_removed)
         manager.task_updated.connect(self.setup_menu)
 
-    def create_icon(self) -> QIcon:
+        # Connect to existing tasks
+        for task_id, task in manager.tasks.items():
+            task.attention_required.connect(self._on_attention_changed)
+            task.status_changed.connect(self._on_task_status_changed)
+
+    def _on_task_added(self, task_id: str):
+        """Handle new task added - connect attention signal."""
+        task = self.manager.tasks.get(task_id)
+        if task:
+            task.attention_required.connect(self._on_attention_changed)
+            task.status_changed.connect(self._on_task_status_changed)
+        self.setup_menu()
+
+    def _on_task_removed(self, task_id: str):
+        """Handle task removed - clean up attention tracking."""
+        self._tasks_needing_attention.discard(task_id)
+        self._update_icon()
+        self.setup_menu()
+
+    def _on_task_status_changed(self, task_id: str):
+        """Handle task status change for error notifications."""
+        task = self.manager.tasks.get(task_id)
+        if task and task.status == TaskStatus.ERROR:
+            self._tasks_needing_attention.discard(task_id)
+            self._update_icon()
+            # Send error notification
+            if app_settings.notifications_enabled and app_settings.notification_on_error:
+                self.showMessage(
+                    "Task Error",
+                    f"'{task.config.name}' has stopped with an error (exit code: {task.exit_code})",
+                    QSystemTrayIcon.MessageIcon.Critical,
+                    5000
+                )
+
+    def _on_attention_changed(self, task_id: str, needs_attention: bool):
+        """Handle attention state change from a task."""
+        task = self.manager.tasks.get(task_id)
+        if not task:
+            return
+
+        if needs_attention:
+            self._tasks_needing_attention.add(task_id)
+            # Send notification
+            if app_settings.notifications_enabled and app_settings.notification_on_attention:
+                self.showMessage(
+                    "Attention Required",
+                    f"'{task.config.name}' requires your input",
+                    QSystemTrayIcon.MessageIcon.Warning,
+                    5000
+                )
+        else:
+            self._tasks_needing_attention.discard(task_id)
+
+        self._update_icon()
+        self.setup_menu()
+
+    def _update_icon(self):
+        """Update tray icon based on attention state."""
+        if self._tasks_needing_attention:
+            self.setIcon(self._attention_icon)
+            self.setToolTip(f"Task Runner - {len(self._tasks_needing_attention)} task(s) need attention")
+        else:
+            self.setIcon(self._normal_icon)
+            self.setToolTip("Task Runner")
+
+    def _create_icon(self, attention: bool = False) -> QIcon:
         pixmap = QPixmap(64, 64)
         pixmap.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setBrush(QColor("#06b6d4"))
+
+        # Background color changes based on attention state
+        if attention:
+            painter.setBrush(QColor("#f472b6"))  # Pink/magenta for attention
+        else:
+            painter.setBrush(QColor("#06b6d4"))  # Cyan for normal
+
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRoundedRect(8, 8, 48, 48, 12, 12)
         painter.setBrush(QColor("#ffffff"))
@@ -3644,6 +4017,18 @@ class TrayIcon(QSystemTrayIcon):
         triangle.append(QPoint(24, 46))
         triangle.append(QPoint(46, 32))
         painter.drawPolygon(triangle)
+
+        # Add attention indicator (exclamation mark badge)
+        if attention:
+            painter.setBrush(QColor("#fbbf24"))  # Yellow badge
+            painter.drawEllipse(44, 4, 16, 16)
+            painter.setPen(QColor("#000000"))
+            font = painter.font()
+            font.setBold(True)
+            font.setPixelSize(12)
+            painter.setFont(font)
+            painter.drawText(48, 16, "!")
+
         painter.end()
         return QIcon(pixmap)
 
@@ -3676,9 +4061,16 @@ class TrayIcon(QSystemTrayIcon):
 
         menu.addSeparator()
 
-        # Quick task controls
+        # Quick task controls - separate attention, running, and stopped
+        attention = [t for t in self.manager.tasks.values() if t.status == TaskStatus.AWAITING_INPUT]
         running = [t for t in self.manager.tasks.values() if t.status == TaskStatus.RUNNING]
-        stopped = [t for t in self.manager.tasks.values() if t.status != TaskStatus.RUNNING]
+        stopped = [t for t in self.manager.tasks.values() if t.status not in (TaskStatus.RUNNING, TaskStatus.AWAITING_INPUT)]
+
+        if attention:
+            menu.addSection("⚠ Needs Attention")
+            for task in attention[:5]:
+                action = menu.addAction(f"⚠ {task.config.name}")
+                action.triggered.connect(lambda _, t=task: self._focus_task(t))
 
         if running:
             menu.addSection("Running")
@@ -3717,6 +4109,12 @@ class TrayIcon(QSystemTrayIcon):
     def _delete_agent(self, template: AgentTemplate):
         """Delete an agent from the tray menu."""
         self.main_window._delete_agent(template)
+
+    def _focus_task(self, task: ManagedTask):
+        """Focus on a task that needs attention."""
+        self.show_window()
+        # Select the task in the main window
+        self.main_window.select_task(task.id)
 
     def on_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
