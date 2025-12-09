@@ -7,7 +7,8 @@ Dependencies:
     pip install PyQt6 psutil
 
 Usage:
-    python task_runner.py
+    python task_runner.py          # Normal mode
+    python task_runner.py --debug  # Debug mode (verbose logging)
 """
 
 __version__ = "1.0.0"
@@ -17,12 +18,87 @@ import sys
 import os
 import json
 import signal
+import argparse
+import traceback
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass, field, asdict
 from typing import Optional
 from enum import Enum
 from collections import deque
+
+# =============================================================================
+# Debug / Logging Setup
+# =============================================================================
+
+DEBUG = False
+
+def debug_log(msg: str):
+    """Print debug message if debug mode is enabled."""
+    if DEBUG:
+        timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        print(f"[DEBUG {timestamp}] {msg}", file=sys.stderr)
+
+def check_environment():
+    """Check and print environment info for debugging."""
+    print("=" * 50)
+    print("Task Runner Debug Info")
+    print("=" * 50)
+    print(f"Version:     {__version__}")
+    print(f"Python:      {sys.version}")
+    print(f"Platform:    {sys.platform}")
+    print(f"CWD:         {os.getcwd()}")
+    print(f"HOME:        {Path.home()}")
+    print(f"DISPLAY:     {os.environ.get('DISPLAY', 'not set')}")
+    print(f"WAYLAND:     {os.environ.get('WAYLAND_DISPLAY', 'not set')}")
+    print(f"XDG_SESSION: {os.environ.get('XDG_SESSION_TYPE', 'not set')}")
+    print(f"XDG_DESKTOP: {os.environ.get('XDG_CURRENT_DESKTOP', 'not set')}")
+    print("-" * 50)
+
+    # Check PyQt6
+    try:
+        from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR
+        print(f"PyQt6:       {PYQT_VERSION_STR}")
+        print(f"Qt:          {QT_VERSION_STR}")
+    except ImportError as e:
+        print(f"PyQt6:       NOT INSTALLED - {e}")
+        return False
+
+    # Check psutil
+    try:
+        import psutil
+        print(f"psutil:      {psutil.__version__}")
+    except ImportError:
+        print("psutil:      NOT INSTALLED (optional)")
+
+    # Check system tray
+    try:
+        from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
+        # Need QApplication instance to check tray
+        app = QApplication.instance()
+        if app is None:
+            app = QApplication([])
+        available = QSystemTrayIcon.isSystemTrayAvailable()
+        print(f"System Tray: {'Available' if available else 'NOT AVAILABLE'}")
+        if not available:
+            print("")
+            print("⚠️  System tray not available!")
+            print("   Possible fixes:")
+            print("   - KDE/XFCE/etc: Should work, try restarting the panel")
+            print("   - GNOME: Install gnome-shell-extension-appindicator")
+            print("   - Hyprland/Sway: Enable tray in waybar/eww config")
+            print("   - Wait a few seconds after login for tray to initialize")
+            return False
+    except Exception as e:
+        print(f"System Tray: ERROR - {e}")
+        return False
+
+    print("-" * 50)
+    print(f"Config dir:  {CONFIG_DIR}")
+    print(f"Config file: {CONFIG_FILE} ({'exists' if CONFIG_FILE.exists() else 'not found'})")
+    print(f"Log dir:     {LOG_DIR}")
+    print("=" * 50)
+    return True
 
 from PyQt6.QtWidgets import (
     QApplication, QSystemTrayIcon, QMenu, QWidget, QVBoxLayout,
@@ -32,9 +108,9 @@ from PyQt6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
     QGroupBox, QComboBox, QSpinBox, QProgressBar
 )
-from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QFont, QTextCursor, QPen, QPainterPath
+from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QFont, QTextCursor, QPen, QPainterPath, QPolygon
 from PyQt6.QtCore import (
-    Qt, QProcess, QTimer, pyqtSignal, QObject, QByteArray, QRectF
+    Qt, QProcess, QTimer, pyqtSignal, QObject, QByteArray, QRectF, QPoint
 )
 
 # Optional but recommended for resource monitoring
@@ -1377,9 +1453,11 @@ class TrayIcon(QSystemTrayIcon):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRoundedRect(8, 8, 48, 48, 12, 12)
         painter.setBrush(QColor("#ffffff"))
-        painter.drawPolygon([
-            (24, 20), (24, 44), (44, 32)  # Play icon
-        ].__class__([(24, 20), (24, 44), (44, 32)]))
+        triangle = QPolygon()
+        triangle.append(QPoint(24, 18))
+        triangle.append(QPoint(24, 46))
+        triangle.append(QPoint(46, 32))
+        painter.drawPolygon(triangle)
         painter.end()
         return QIcon(pixmap)
 
