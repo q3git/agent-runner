@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Task Runner
+Comment=Background task manager with system tray
+GenericName=Task Manager
+Exec=python {{APP_DIR}}/task_runner.py
+Icon={{APP_NAME}}
+Type=Application
+Categories=Utility;System;Monitor;
+Keywords=tasks;background;process;manager;agent;runner;
+StartupNotify=false
+StartupWMClass=task-runner
+Terminal=false
