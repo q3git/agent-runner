@@ -263,16 +263,9 @@ def detect_input_request(text: str) -> bool:
 # OS Notifications
 # =============================================================================
 
-def check_notification_support() -> bool:
-    """Check if desktop notifications are supported."""
-    try:
-        # Try to import the notification library
-        from PyQt6.QtWidgets import QSystemTrayIcon
-        return QSystemTrayIcon.isSystemTrayAvailable()
-    except Exception:
-        return False
-
-HAS_NOTIFICATIONS = check_notification_support()
+# Note: Actual notification support check happens after QApplication is created
+# This is just a placeholder that will be updated at runtime
+HAS_NOTIFICATIONS = True  # Assume available, actual check in main()
 
 # =============================================================================
 # Terminal Detection & tmux Support
@@ -2625,10 +2618,11 @@ class CreateAgentDialog(QDialog):
 class QuickStartAgentDialog(QDialog):
     """Quick dialog to start a configured agent with a prompt."""
 
-    def __init__(self, template: AgentTemplate, parent=None):
+    def __init__(self, template: AgentTemplate, parent=None, default_directory: str = None):
         super().__init__(parent)
         self.template = template
         self.profile = agent_profile_manager.get_profile(template.profile_id)
+        self._override_directory = default_directory  # Directory passed from file manager
         self.setWindowTitle(f"Start {template.name}")
         self.setMinimumWidth(500)
         self.setup_ui()
@@ -2661,7 +2655,9 @@ class QuickStartAgentDialog(QDialog):
         dir_layout = QHBoxLayout(dir_group)
 
         self.dir_input = QLineEdit()
-        self.dir_input.setText(self.template.default_directory)
+        # Use override directory (from file manager) if provided, else use template default
+        default_dir = self._override_directory or self.template.default_directory
+        self.dir_input.setText(default_dir)
         self.dir_input.setPlaceholderText("Leave empty to use default")
         dir_layout.addWidget(self.dir_input)
 
@@ -3623,6 +3619,62 @@ class SettingsDialog(QDialog):
         self.accept()
 
 
+class AgentSelectionDialog(QDialog):
+    """Dialog to select an agent when multiple are available (used from file manager)."""
+
+    def __init__(self, templates: list[AgentTemplate], directory: str = None, parent=None):
+        super().__init__(parent)
+        self.templates = templates
+        self.directory = directory
+        self.selected_template: Optional[AgentTemplate] = None
+        self.setWindowTitle("Select Agent")
+        self.setMinimumWidth(400)
+        self.setup_ui()
+
+    def setup_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setSpacing(16)
+
+        # Header
+        header_label = QLabel("Select an agent to run:")
+        header_label.setStyleSheet("font-weight: bold; font-size: 14px;")
+        layout.addWidget(header_label)
+
+        # Show directory being used
+        if self.directory:
+            dir_label = QLabel(f"Directory: {self.directory}")
+            dir_label.setStyleSheet("color: #71717a; font-size: 11px;")
+            dir_label.setWordWrap(True)
+            layout.addWidget(dir_label)
+
+        # Agent buttons
+        for template in self.templates:
+            btn = QPushButton(f"{template.icon}  {template.name}")
+            btn.setStyleSheet("""
+                QPushButton {
+                    text-align: left;
+                    padding: 12px 16px;
+                    font-size: 13px;
+                }
+            """)
+            btn.clicked.connect(lambda checked, t=template: self._select_template(t))
+            layout.addWidget(btn)
+
+        layout.addStretch()
+
+        # Cancel button
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        layout.addWidget(cancel_btn)
+
+    def _select_template(self, template: AgentTemplate):
+        self.selected_template = template
+        self.accept()
+
+    def get_selected_template(self) -> Optional[AgentTemplate]:
+        return self.selected_template
+
+
 class MainWindow(QWidget):
     """Main application window."""
 
@@ -3822,9 +3874,9 @@ class MainWindow(QWidget):
             agent_template_manager.delete_template(template.id)
             self._update_agent_menu()
 
-    def _quick_start_agent(self, template: AgentTemplate):
+    def _quick_start_agent(self, template: AgentTemplate, directory: str = None):
         """Show the quick start dialog for a template."""
-        dialog = QuickStartAgentDialog(template, self)
+        dialog = QuickStartAgentDialog(template, self, default_directory=directory)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             config = dialog.get_task_config()
             if config:
@@ -3835,6 +3887,36 @@ class MainWindow(QWidget):
                 if task:
                     task.start()
                     self.select_task(task_id)
+
+    def open_quick_start_agent(self, directory: str = None):
+        """Open a dialog to select an agent and start it with the given directory.
+
+        This is called when launching from file manager context menu.
+        """
+        templates = agent_template_manager.get_all_templates()
+
+        if not templates:
+            # No agents configured - offer to create one
+            reply = QMessageBox.question(
+                self, "No Agents Configured",
+                "You don't have any agents configured yet.\n\n"
+                "Would you like to create one now?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self.create_agent()
+            return
+
+        if len(templates) == 1:
+            # Only one agent - use it directly
+            self._quick_start_agent(templates[0], directory)
+        else:
+            # Multiple agents - show selection dialog
+            dialog = AgentSelectionDialog(templates, directory, self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                template = dialog.get_selected_template()
+                if template:
+                    self._quick_start_agent(template, directory)
 
     def handle_action(self, action: str, task_id: str):
         task = self.manager.get_task(task_id)
@@ -4136,7 +4218,31 @@ class TrayIcon(QSystemTrayIcon):
 # Main Entry Point
 # =============================================================================
 
+def parse_args():
+    """Parse command line arguments."""
+    parser = argparse.ArgumentParser(
+        description="Task Runner - Background task manager with AI agent support"
+    )
+    parser.add_argument(
+        "--debug", action="store_true",
+        help="Enable debug mode with verbose logging"
+    )
+    parser.add_argument(
+        "--agent-dir", metavar="DIR",
+        help="Open Quick Start Agent dialog with the specified directory"
+    )
+    return parser.parse_args()
+
+
 def main():
+    global HAS_NOTIFICATIONS, DEBUG
+
+    args = parse_args()
+
+    if args.debug:
+        DEBUG = True
+        check_environment()
+
     app = QApplication(sys.argv)
     app.setApplicationName("Task Runner")
     app.setQuitOnLastWindowClosed(False)
@@ -4158,18 +4264,35 @@ def main():
         QMessageBox.critical(None, "Error", "System tray not available!")
         sys.exit(1)
 
+    # Now we can safely check notification support
+    HAS_NOTIFICATIONS = QSystemTrayIcon.supportsMessages()
+
     manager = TaskManager()
     main_window = MainWindow(manager)
     tray = TrayIcon(manager, main_window)
     tray.show()
 
-    # Show notification
-    tray.showMessage(
-        "Task Runner",
-        f"Running with {len(manager.tasks)} saved tasks",
-        QSystemTrayIcon.MessageIcon.Information,
-        2000
-    )
+    # If --agent-dir was provided, open the Quick Start Agent dialog
+    if args.agent_dir:
+        directory = os.path.abspath(args.agent_dir)
+        if os.path.isdir(directory):
+            # Show the main window and open Quick Start Agent dialog
+            main_window.show()
+            # Use a timer to ensure the window is fully initialized
+            QTimer.singleShot(100, lambda: main_window.open_quick_start_agent(directory))
+        else:
+            QMessageBox.warning(
+                None, "Invalid Directory",
+                f"The directory does not exist:\n{directory}"
+            )
+    else:
+        # Show notification for normal startup
+        tray.showMessage(
+            "Task Runner",
+            f"Running with {len(manager.tasks)} saved tasks",
+            QSystemTrayIcon.MessageIcon.Information,
+            2000
+        )
 
     # Handle SIGINT gracefully
     signal.signal(signal.SIGINT, lambda *_: tray.quit_app())

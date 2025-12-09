@@ -24,6 +24,8 @@ PYTHON_FILE="$SCRIPT_DIR/task_runner.py"
 DESKTOP_FILE="$SCRIPT_DIR/task-runner.desktop"
 ICON_FILE="$SCRIPT_DIR/icon.svg"
 
+# File manager integration paths (these are generated inline, not from files)
+
 # Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -87,6 +89,15 @@ ICON_FILE="$ICON_DIR/$APP_NAME.svg"
 SYSTEMD_DIR="$HOME/.config/systemd/user"
 SERVICE_FILE="$SYSTEMD_DIR/$APP_NAME.service"
 
+# File manager integration paths
+DOLPHIN_SERVICE_DIR="$HOME/.local/share/kio/servicemenus"
+DOLPHIN_SERVICE_FILE="$DOLPHIN_SERVICE_DIR/$APP_NAME.desktop"
+NAUTILUS_SCRIPT_DIR="$HOME/.local/share/nautilus/scripts"
+NAUTILUS_SCRIPT_FILE="$NAUTILUS_SCRIPT_DIR/Run with Agent"
+NEMO_ACTION_DIR="$HOME/.local/share/nemo/actions"
+NEMO_ACTION_FILE="$NEMO_ACTION_DIR/$APP_NAME.nemo_action"
+THUNAR_UCA_FILE="$HOME/.config/Thunar/uca.xml"
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -134,6 +145,12 @@ uninstall() {
     [ -f "$AUTOSTART_FILE" ] && rm "$AUTOSTART_FILE" && log_info "Removed autostart entry"
     [ -f "$ICON_FILE" ] && rm "$ICON_FILE" && log_info "Removed icon"
     [ -f "$SERVICE_FILE" ] && rm "$SERVICE_FILE" && log_info "Removed systemd service"
+
+    # Remove file manager integrations
+    [ -f "$DOLPHIN_SERVICE_FILE" ] && rm "$DOLPHIN_SERVICE_FILE" && log_info "Removed Dolphin service menu"
+    [ -f "$APP_DIR/run-agent.sh" ] && rm "$APP_DIR/run-agent.sh"
+    [ -f "$NAUTILUS_SCRIPT_FILE" ] && rm "$NAUTILUS_SCRIPT_FILE" && log_info "Removed Nautilus script"
+    [ -f "$NEMO_ACTION_FILE" ] && rm "$NEMO_ACTION_FILE" && log_info "Removed Nemo action"
 
     if [ -d "$CONFIG_DIR" ]; then
         echo ""
@@ -289,6 +306,9 @@ install() {
         log_info "Keeping existing autostart configuration"
     fi
 
+    # File manager integration
+    setup_file_manager_integration
+
     echo ""
     echo -e "${GREEN}════════════════════════════════════════${NC}"
     echo -e "${GREEN}  ✓ Task Runner installed successfully! ${NC}"
@@ -337,6 +357,116 @@ EOF
     systemctl --user daemon-reload
     systemctl --user enable "$APP_NAME.service"
     systemctl --user start "$APP_NAME.service"
+}
+
+setup_file_manager_integration() {
+    echo ""
+    echo -e "${CYAN}File Manager Integration${NC}"
+    echo "  Add 'Run with Agent' to right-click context menu?"
+    echo ""
+
+    # Detect available file managers
+    DETECTED_FMS=""
+    command -v dolphin &>/dev/null && DETECTED_FMS+=" Dolphin"
+    command -v nautilus &>/dev/null && DETECTED_FMS+=" Nautilus"
+    command -v nemo &>/dev/null && DETECTED_FMS+=" Nemo"
+    command -v thunar &>/dev/null && DETECTED_FMS+=" Thunar"
+    command -v pcmanfm &>/dev/null && DETECTED_FMS+=" PCManFM"
+
+    if [ -z "$DETECTED_FMS" ]; then
+        log_warn "No supported file managers detected"
+        return
+    fi
+
+    echo "  Detected:$DETECTED_FMS"
+    echo ""
+    read -p "Install file manager integration? [Y/n] " -n 1 -r
+    echo ""
+
+    if [[ $REPLY =~ ^[Nn]$ ]]; then
+        log_warn "Skipped file manager integration"
+        return
+    fi
+
+    # Install for each detected file manager
+    if command -v dolphin &>/dev/null; then
+        install_dolphin_service
+    fi
+
+    if command -v nautilus &>/dev/null; then
+        install_nautilus_script
+    fi
+
+    if command -v nemo &>/dev/null; then
+        install_nemo_action
+    fi
+
+    # Thunar requires more complex XML editing, skip for now
+    # PCManFM doesn't have a standard action mechanism
+}
+
+install_dolphin_service() {
+    mkdir -p "$DOLPHIN_SERVICE_DIR"
+
+    # Find python path
+    PYTHON_PATH=$(which python3 2>/dev/null || which python 2>/dev/null || echo "/usr/bin/python")
+
+    # Create a launcher script (avoids "not authorized" issues)
+    LAUNCHER_SCRIPT="$APP_DIR/run-agent.sh"
+    cat > "$LAUNCHER_SCRIPT" << EOF
+#!/bin/bash
+exec $PYTHON_PATH "$APP_DIR/task_runner.py" --agent-dir "\$1"
+EOF
+    chmod +x "$LAUNCHER_SCRIPT"
+
+    cat > "$DOLPHIN_SERVICE_FILE" << EOF
+[Desktop Entry]
+Type=Service
+ServiceTypes=KonqPopupMenu/Plugin
+MimeType=inode/directory;
+Actions=runWithAgent;
+Icon=task-runner
+X-KDE-ServiceTypes=KonqPopupMenu/Plugin
+X-KDE-Priority=TopLevel
+X-KDE-StartupNotify=false
+
+[Desktop Action runWithAgent]
+Name=Run with Agent
+Icon=utilities-terminal
+Exec=$LAUNCHER_SCRIPT %f
+EOF
+    chmod +x "$DOLPHIN_SERVICE_FILE"
+    log_info "Installed Dolphin service menu"
+}
+
+install_nautilus_script() {
+    mkdir -p "$NAUTILUS_SCRIPT_DIR"
+    cat > "$NAUTILUS_SCRIPT_FILE" << 'EOF'
+#!/bin/bash
+# Nautilus script to run Task Runner agent on selected directory
+DIR="$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"
+if [ -z "$DIR" ]; then
+    DIR="$NAUTILUS_SCRIPT_CURRENT_URI"
+    DIR="${DIR#file://}"
+fi
+EOF
+    echo "python \"$APP_DIR/task_runner.py\" --agent-dir \"\$DIR\"" >> "$NAUTILUS_SCRIPT_FILE"
+    chmod +x "$NAUTILUS_SCRIPT_FILE"
+    log_info "Installed Nautilus script"
+}
+
+install_nemo_action() {
+    mkdir -p "$NEMO_ACTION_DIR"
+    cat > "$NEMO_ACTION_FILE" << EOF
+[Nemo Action]
+Name=Run with Agent
+Comment=Start an AI agent in this directory
+Exec=python $APP_DIR/task_runner.py --agent-dir %F
+Icon-Name=task-runner
+Selection=any
+Extensions=dir;
+EOF
+    log_info "Installed Nemo action"
 }
 
 HEADER_CONT_EOF
